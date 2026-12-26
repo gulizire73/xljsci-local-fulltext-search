@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PDF 文献全文搜索</title>
+  <style>
+    :root { color-scheme: light; --ink: #172e2c; --muted: #526865; --line: #cddad4; --accent: #176052; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #f1f5f2; color: var(--ink); font: 16px/1.65 system-ui, "Microsoft YaHei", sans-serif; }
+    main { width: min(960px, calc(100% - 40px)); margin: clamp(32px, 7vw, 90px) auto 64px; }
+    header { border-top: 4px solid var(--accent); padding-top: 24px; margin-bottom: 24px; }
+    h1 { margin: 0; font-size: clamp(30px, 5vw, 48px); letter-spacing: -.04em; line-height: 1.18; }
+    #coverage { margin: 12px 0 0; color: var(--muted); }
+    .controls { display: flex; gap: 10px; }
+    label { display: block; font-weight: 650; margin-bottom: 6px; }
+    input, button, select { font: inherit; border-radius: 8px; }
+    input[type="search"], button, select { min-height: 48px; }
+    input[type="search"], select { min-width: 0; padding: 10px 14px; border: 1px solid #91a9a1; color: var(--ink); background: white; }
+    input[type="search"] { flex: 1; }
+    .scope { margin-bottom: 16px; }
+    .scope .controls { align-items: center; flex-wrap: wrap; }
+    .scope select { width: min(100%, 510px); padding-right: 30px; }
+    .scope .checkbox { display: inline-flex; align-items: center; gap: 6px; margin: 0 0 0 4px; font-size: 14px; font-weight: 500; }
+    .checkbox input { accent-color: var(--accent); }
+    .checkbox:has(:disabled) { color: var(--muted); }
+    button { cursor: pointer; padding: 8px 22px; border: 1px solid var(--accent); background: var(--accent); color: white; font-weight: 650; }
+    button:hover { background: #104b41; }
+    :focus-visible { outline: 3px solid #2b7fbd; outline-offset: 3px; }
+    .hint, .detail { color: var(--muted); font-size: 14px; }
+    .hint { margin: 8px 0 0; }
+    #status { font-weight: 650; margin: 26px 0 10px; }
+    #results { margin: 0; padding: 0; list-style: none; }
+    .result { padding: 15px 18px; background: #fff; border: 1px solid var(--line); border-radius: 8px; margin: 0 0 10px; overflow-wrap: anywhere; }
+    .result h2 { margin: 0; font-size: 17px; line-height: 1.4; }
+    a { color: #0b5d50; text-underline-offset: 3px; }
+    .detail { margin: 4px 0; }
+    .snippet { margin: 8px 0 0; }
+    mark { color: #322600; background: #ffe79e; padding: 0 2px; border-radius: 2px; }
+    #more { margin-top: 8px; }
+    @media (max-width: 480px) { main { width: calc(100% - 24px); } button { padding-inline: 12px; } }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>PDF 文献全文搜索</h1>
+    <p id="coverage"></p>
+  </header>
+  <form id="search" role="search">
+    <div class="scope">
+      <label for="folder">搜索范围</label>
+      <div class="controls">
+        <select id="folder" aria-describedby="scope-summary">
+          <option value="">全部已索引文献</option>
+        </select>
+        <label class="checkbox"><input id="include-subfolders" type="checkbox" disabled>包含子文件夹</label>
+      </div>
+      <p class="hint" id="scope-summary" aria-live="polite"></p>
+    </div>
+    <label for="query">关键词或短语</label>
+    <div class="controls">
+      <input id="query" name="query" type="search" autocomplete="off" maxlength="250" placeholder="例如 high-speed rail" aria-describedby="search-hint">
+      <button type="submit">搜索</button>
+    </div>
+    <p class="hint" id="search-hint">按输入的词或短语在正文中查找，英文字母不区分大小写。</p>
+  </form>
+  <p id="status" role="status"></p>
+  <ul id="results" aria-label="搜索结果"></ul>
+  <button id="more" type="button" hidden>显示更多</button>
+  <noscript>请在允许 JavaScript 的浏览器中打开此文件。</noscript>
+</main>
+<script id="index" type="application/json"><!--INDEX_DATA--></script>
+<script>
+  "use strict";
+  const index = JSON.parse(document.getElementById("index").textContent);
+  const query = document.getElementById("query");
+  const folder = document.getElementById("folder");
+  const includeSubfolders = document.getElementById("include-subfolders");
+  const scopeSummary = document.getElementById("scope-summary");
+  const results = document.getElementById("results");
+  const status = document.getElementById("status");
+  const more = document.getElementById("more");
+  const inClient = index.documents.some(doc => doc.preview);
+  const pageSize = 30;
+  let hits = [];
+  let shown = 0;
+
+  const indexedPages = index.pageCount - index.emptyCount;
+  document.getElementById("coverage").textContent =
+    `本地索引 · ${index.documents.length} 份 PDF · ${indexedPages} 页可搜索` +
+    (index.skippedCount ? ` · ${index.skippedCount} 份未读取` : "") +
+    (index.emptyCount ? `（${index.emptyCount} 页未提取到文字）` : "");
+
+  const folderPaths = Object.keys(index.folders);
+  for (const path of folderPaths) {
+    const option = element("option", path === "." ? "所选目录顶层" : path.replaceAll("/", " / "));
+    option.value = path;
+    folder.append(option);
+  }
+
+  function isSubfolder(path, parent) {
+    return path !== parent && (parent === "." || path.startsWith(parent + "/"));
+  }
+
+  function documentsInScope() {
+    if (!folder.value) return index.documents;
+    const paths = folderPaths.filter(path =>
+      path === folder.value || (includeSubfolders.checked && isSubfolder(path, folder.value))
+    );
+    const ids = new Set(paths.flatMap(path => index.folders[path]));
+    return index.documents.filter(doc => ids.has(doc.id));
+  }
+
+  function updateScopeSummary() {
+    includeSubfolders.disabled = !folder.value || !folderPaths.some(path => isSubfolder(path, folder.value));
+    if (includeSubfolders.disabled) includeSubfolders.checked = false;
+    const count = documentsInScope().length;
+    scopeSummary.textContent = folder.value
+      ? `所选范围内有 ${count} 份已索引 PDF。`
+      : "选择文件夹后，可勾选「包含子文件夹」扩大搜索范围。";
+  }
+  updateScopeSummary();
+
+  function normalizeQuery(value) {
+    return value.normalize("NFKC")
+      .replace(/[\u00ad\u200b]/g, "")
+      .replace(/[\u2010\u2011\u2212]/g, "-")
+      .replace(/\s+/g, " ")
+      .replace(/(?<=[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]) +(?=[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff])/g, "")
+      .trim();
+  }
+
+  function findPages(phrase, documents) {
+    const literal = phrase.replace(/[.*+?^$(){}|[\]\\]/g, "\\$&");
+    const pattern = new RegExp(literal, "giu");
+    const matched = [];
+    for (const doc of documents) {
+      doc.pages.forEach((text, offset) => {
+        const matches = text.matchAll(pattern);
+        const first = matches.next().value;
+        if (!first) return;
+        let count = 1;
+        for (const match of matches) count += 1;
+        matched.push({ doc, page: offset + 1, text, position: first.index, match: first[0], count });
+      });
+    }
+    return matched;
+  }
+
+  function element(tag, text, className) {
+    const node = document.createElement(tag);
+    if (text) node.textContent = text;
+    if (className) node.className = className;
+    return node;
+  }
+
+  function resultCard(hit) {
+    const item = element("li", "", "result");
+    const link = element("a", hit.doc.title);
+    if (hit.doc.preview) {
+      link.href = hit.doc.preview + hit.page;
+    } else {
+      link.href = `${hit.doc.url}#page=${hit.page}`;
+      link.target = "_blank";
+      link.rel = "noopener";
+    }
+    link.setAttribute("aria-label", `打开 ${hit.doc.title}，第 ${hit.page} 页`);
+    const heading = element("h2");
+    heading.append(link);
+    const detail = element("p", `第 ${hit.page} 页 · ${hit.count} 处匹配`, "detail");
+    const snippet = element("p", "", "snippet");
+    const start = Math.max(0, hit.position - 85);
+    const matchEnd = hit.position + hit.match.length;
+    const end = Math.min(hit.text.length, matchEnd + 125);
+    snippet.append(
+      (start ? "…" : "") + hit.text.slice(start, hit.position),
+      element("mark", hit.match),
+      hit.text.slice(matchEnd, end) + (end < hit.text.length ? "…" : "")
+    );
+    item.append(heading, detail, snippet);
+    return item;
+  }
+
+  function renderNext() {
+    const next = hits.slice(shown, shown + pageSize);
+    if (!next.length) return;
+    results.append(...next.map(resultCard));
+    shown += next.length;
+    more.hidden = shown >= hits.length;
+    if (!more.hidden) more.textContent = `显示更多（已显示 ${shown} / ${hits.length} 页）`;
+  }
+
+  function searchScope() {
+    const phrase = normalizeQuery(query.value);
+    if (inClient) {
+      try {
+        sessionStorage.setItem("pdf-search-state", JSON.stringify([query.value, folder.value, includeSubfolders.checked]));
+      } catch {}
+    }
+    results.replaceChildren();
+    shown = 0;
+    more.hidden = true;
+    if (!phrase) {
+      status.textContent = "请输入关键词或短语。";
+      return;
+    }
+    hits = findPages(phrase, documentsInScope());
+    const docs = new Set(hits.map(hit => hit.doc.id)).size;
+    status.textContent = hits.length
+      ? `找到 ${docs} 份 PDF，共 ${hits.length} 个命中页`
+      : "所选范围内没有找到这段文字。";
+    renderNext();
+  }
+  document.getElementById("search").addEventListener("submit", event => {
+    event.preventDefault();
+    searchScope();
+  });
+  for (const control of [folder, includeSubfolders]) {
+    control.addEventListener("change", () => {
+      updateScopeSummary();
+      if (normalizeQuery(query.value)) searchScope();
+    });
+  }
+  more.addEventListener("click", renderNext);
+  if (inClient) {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem("pdf-search-state") || "null");
+      if (saved) {
+        query.value = saved[0];
+        folder.value = folderPaths.includes(saved[1]) ? saved[1] : "";
+        includeSubfolders.checked = saved[2];
+        updateScopeSummary();
+        if (normalizeQuery(query.value)) searchScope();
+      }
+    } catch {}
+  }
+</script>
+</body>
+</html>
